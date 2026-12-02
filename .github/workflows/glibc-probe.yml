@@ -24,7 +24,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "./RustApp -> target"
-      - run: cargo install cargo-packager --locked
+      # cargo-packager 0.11.8 writes AppRun 0744, which current appimagetool rejects (cargo-packager #492, fixed on main, unreleased)
+      - run: cargo install --git https://github.com/crabnebula-dev/cargo-packager --rev e2c8d5fb284b3eb14ccd41b6b076ca3b91f4a521 cargo-packager --locked
+      - name: Build (Linux)
+        working-directory: ./RustApp
+        run: just build-release --target x86_64-unknown-linux-gnu
+      - name: Report binary
+        run: |
+          grep -E '^PRETTY_NAME' /etc/os-release; ldd --version | head -1
+          B=RustApp/target/x86_64-unknown-linux-gnu/release/android-mic
+          echo "binary max GLIBC: $(objdump -T $B | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)"
+          objdump -T $B | grep -E 'GLIBC_2\.(4[0-9])' || true
       - name: Package (Linux)
         working-directory: ./RustApp
         run: |
@@ -48,6 +58,8 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           path: built
+      - name: Runtime libraries
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev libjack-jackd2-dev libpipewire-0.3-dev libpulse-dev libxkbcommon-dev xvfb >/dev/null
       - name: Download published AppImages
         env:
           GH_TOKEN: ${{ github.token }}
@@ -55,7 +67,6 @@ jobs:
           mkdir -p published
           gh release download 2.2.12 -R teamclouday/AndroidMic -p '*.AppImage' -D published
           gh release download 2.2.11 -R teamclouday/AndroidMic -p '*.AppImage' -D published
-          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb >/dev/null
       - name: Run each AppImage twice on ubuntu-24.04
         run: |
           grep -E '^PRETTY_NAME' /etc/os-release; ldd --version | head -1
@@ -65,6 +76,7 @@ jobs:
             (cd "$d" && ./x.AppImage --appimage-extract >/dev/null)
             need=$(find "$d/squashfs-root" -type f -exec file {} + | grep ELF | cut -d: -f1 | xargs -r objdump -T 2>/dev/null | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
             echo "max GLIBC needed by any ELF in AppImage: $need"
+            ls -l "$d/squashfs-root/AppRun" | cut -c1-10
             for i in 1 2; do
               timeout 20 xvfb-run -a "$d/squashfs-root/AppRun" --help > "$d/out.txt" 2>&1; rc=$?
               echo "run $i: exit=$rc; $(head -c 300 "$d/out.txt" | tr '\n' ' ')"

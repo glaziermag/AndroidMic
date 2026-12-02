@@ -1,0 +1,43 @@
+name: glibc test
+on: [push, workflow_dispatch]
+jobs:
+  run-appimages:
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [ubuntu-24.04, ubuntu-latest]
+    runs-on: ${{ matrix.host }}
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: built
+          run-id: 46896922636
+          github-token: ${{ github.token }}
+      - name: Runtime libraries
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev libjack-jackd2-dev libpipewire-0.3-dev libpulse-dev libxkbcommon-dev xvfb >/dev/null
+      - name: Download published AppImages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p published
+          gh release download 2.2.12 -R teamclouday/AndroidMic -p '*.AppImage' -D published
+          gh release download 2.2.11 -R teamclouday/AndroidMic -p '*.AppImage' -D published
+      - name: Run each AppImage twice
+        shell: bash {0}
+        run: |
+          grep -E '^PRETTY_NAME' /etc/os-release; ldd --version | head -1
+          for a in published/*.AppImage built/*/*.AppImage; do
+            echo "=== $a sha256=$(sha256sum "$a" | cut -c1-16)"
+            d=$(mktemp -d); cp "$a" "$d/x.AppImage"; chmod +x "$d/x.AppImage"
+            (cd "$d" && ./x.AppImage --appimage-extract >/dev/null)
+            need=$(find "$d/squashfs-root" -type f -exec file {} + | grep ELF | cut -d: -f1 | xargs -r objdump -T 2>/dev/null | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+            echo "max GLIBC needed by any ELF in AppImage: $need"
+            for i in 1 2; do
+              timeout 20 xvfb-run -a "$d/squashfs-root/AppRun" --help > "$d/out.txt" 2>&1
+              rc=$?
+              echo "run $i: exit=$rc; $(head -c 220 "$d/out.txt" | tr '\n' ' ')"
+            done
+          done

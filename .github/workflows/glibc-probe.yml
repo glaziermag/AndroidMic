@@ -1,0 +1,72 @@
+name: glibc probe
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: taiki-e/install-action@just
+      - name: Install dependencies (Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libjack-jackd2-dev libpipewire-0.3-dev libpulse-dev libxkbcommon-dev protobuf-compiler
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add x86_64-unknown-linux-gnu
+          rustup component add rust-src --toolchain stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./RustApp -> target"
+      - run: cargo install cargo-packager --locked
+      - name: Package (Linux)
+        working-directory: ./RustApp
+        run: |
+          just build-release --target x86_64-unknown-linux-gnu
+          cargo packager -r -f appimage --target x86_64-unknown-linux-gnu
+      - name: Report
+        run: |
+          grep -E '^PRETTY_NAME' /etc/os-release; ldd --version | head -1
+          B=RustApp/target/x86_64-unknown-linux-gnu/release/android-mic
+          echo "binary max GLIBC: $(objdump -T $B | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)"
+          objdump -T $B | grep -E 'GLIBC_2\.(4[0-9]|39)' || true
+          ls -la RustApp/target/x86_64-unknown-linux-gnu/release/*.AppImage
+      - uses: actions/upload-artifact@v7
+        with:
+          name: appimage-${{ matrix.os }}
+          path: RustApp/target/x86_64-unknown-linux-gnu/release/*.AppImage
+  run-on-24-04:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: built
+      - name: Download published AppImages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p published
+          gh release download 2.2.12 -R teamclouday/AndroidMic -p '*.AppImage' -D published
+          gh release download 2.2.11 -R teamclouday/AndroidMic -p '*.AppImage' -D published
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb >/dev/null
+      - name: Run each AppImage twice on ubuntu-24.04
+        run: |
+          grep -E '^PRETTY_NAME' /etc/os-release; ldd --version | head -1
+          for a in published/*.AppImage built/*/*.AppImage; do
+            echo "=== $a"
+            d=$(mktemp -d); cp "$a" "$d/x.AppImage"; chmod +x "$d/x.AppImage"
+            (cd "$d" && ./x.AppImage --appimage-extract >/dev/null)
+            need=$(find "$d/squashfs-root" -type f -exec file {} + | grep ELF | cut -d: -f1 | xargs -r objdump -T 2>/dev/null | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+            echo "max GLIBC needed by any ELF in AppImage: $need"
+            for i in 1 2; do
+              timeout 20 xvfb-run -a "$d/squashfs-root/AppRun" --help > "$d/out.txt" 2>&1; rc=$?
+              echo "run $i: exit=$rc; $(head -c 300 "$d/out.txt" | tr '\n' ' ')"
+            done
+          done
